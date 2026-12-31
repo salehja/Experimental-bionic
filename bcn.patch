@@ -1,0 +1,312 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+index 854d690..bf7633d 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+@@ -954,8 +954,35 @@ bool Instance::IsFormatSupported(const vk::Format format,
+     return (GetFormatFeatureFlags(format) & flags) == flags;
+ }
+ 
++static vk::Format BcFallbackFormat(const vk::Format format) {
++    using F = vk::Format;
++    switch (format) {
++    case F::eBc1RgbUnormBlock: case F::eBc1RgbaUnormBlock:
++    case F::eBc2UnormBlock: case F::eBc3UnormBlock: case F::eBc7UnormBlock:
++        return F::eR8G8B8A8Unorm;
++    case F::eBc1RgbSrgbBlock: case F::eBc1RgbaSrgbBlock:
++    case F::eBc2SrgbBlock: case F::eBc3SrgbBlock: case F::eBc7SrgbBlock:
++        return F::eR8G8B8A8Srgb;
++    case F::eBc4UnormBlock: return F::eR8Unorm;
++    case F::eBc4SnormBlock: return F::eR8Snorm;
++    case F::eBc5UnormBlock: return F::eR8G8Unorm;
++    case F::eBc5SnormBlock: return F::eR8G8Snorm;
++    case F::eBc6HUfloatBlock: case F::eBc6HSfloatBlock:
++        return F::eR16G16B16A16Sfloat;
++    default: return F::eUndefined;
++    }
++}
++
++bool Instance::IsBcEmulated(const vk::Format format) const {
++    return BcFallbackFormat(format) != vk::Format::eUndefined &&
++           !IsFormatSupported(format, vk::FormatFeatureFlagBits2::eSampledImage);
++}
++
+ vk::Format Instance::GetSupportedFormat(const vk::Format format,
+                                         const vk::FormatFeatureFlags2 flags) const {
++    if (IsBcEmulated(format)) {
++        return BcFallbackFormat(format);
++    }
+     if (!IsFormatSupported(format, flags)) [[unlikely]] {
+         switch (format) {
+         case vk::Format::eD16UnormS8Uint:
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
+index df56b2e..3a2358c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
+@@ -33,6 +33,9 @@ public:
+     std::string GetDriverVersionName();
+ 
+     /// Gets a compatibility format if the format is not supported.
++    /// True for a BC format this GPU cannot sample (decoded on the CPU instead).
++    [[nodiscard]] bool IsBcEmulated(vk::Format format) const;
++
+     [[nodiscard]] vk::Format GetSupportedFormat(vk::Format format,
+                                                 vk::FormatFeatureFlags2 flags) const;
+ 
+diff --git a/gpu/shadps4/video_core/texture_cache/bc_decode.h b/gpu/shadps4/video_core/texture_cache/bc_decode.h
+new file mode 100644
+index 0000000..a586021
+--- /dev/null
++++ b/gpu/shadps4/video_core/texture_cache/bc_decode.h
+@@ -0,0 +1,88 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// CPU fallback for GPUs without BC (S3TC/RGTC/BPTC) support, e.g. PowerVR.
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++#define BCDEC_STATIC
++#define BCDEC_IMPLEMENTATION
++#include "bcdec.h" // downloaded by the build workflow
++
++namespace VideoCore::Bc {
++
++enum class Kind { Bc1, Bc2, Bc3, Bc4, Bc4S, Bc5, Bc5S, Bc6U, Bc6S, Bc7 };
++
++inline uint32_t BlockBytes(Kind k) {
++    return k == Kind::Bc1 || k == Kind::Bc4 || k == Kind::Bc4S ? 8 : 16;
++}
++inline uint32_t TexelBytes(Kind k) {
++    switch (k) {
++    case Kind::Bc4: case Kind::Bc4S: return 1;
++    case Kind::Bc5: case Kind::Bc5S: return 2;
++    case Kind::Bc6U: case Kind::Bc6S: return 8;
++    default: return 4;
++    }
++}
++
++// One 8 byte BC4 channel into 16 texels, written every `step` bytes.
++inline void Channel(const uint8_t* src, uint8_t* dst, uint32_t step, bool is_signed) {
++    int v[8];
++    v[0] = is_signed ? std::max<int>(int8_t(src[0]), -127) : src[0];
++    v[1] = is_signed ? std::max<int>(int8_t(src[1]), -127) : src[1];
++    if (v[0] > v[1]) {
++        for (int i = 1; i < 7; ++i) v[i + 1] = ((7 - i) * v[0] + i * v[1]) / 7;
++    } else {
++        for (int i = 1; i < 5; ++i) v[i + 1] = ((5 - i) * v[0] + i * v[1]) / 5;
++        v[6] = is_signed ? -127 : 0;
++        v[7] = is_signed ? 127 : 255;
++    }
++    uint64_t bits = 0;
++    for (int i = 0; i < 6; ++i) bits |= uint64_t(src[2 + i]) << (8 * i);
++    for (int i = 0; i < 16; ++i) dst[i * step] = uint8_t(v[(bits >> (3 * i)) & 7]);
++}
++
++// Decodes one block into a tightly packed 4x4 texel array.
++inline void DecodeBlock(Kind k, const uint8_t* src, uint8_t* out) {
++    switch (k) {
++    case Kind::Bc1: bcdec_bc1(src, out, 16); break;
++    case Kind::Bc2: bcdec_bc2(src, out, 16); break;
++    case Kind::Bc3: bcdec_bc3(src, out, 16); break;
++    case Kind::Bc4: case Kind::Bc4S: Channel(src, out, 1, k == Kind::Bc4S); break;
++    case Kind::Bc5: case Kind::Bc5S:
++        Channel(src, out, 2, k == Kind::Bc5S);
++        Channel(src + 8, out + 1, 2, k == Kind::Bc5S);
++        break;
++    case Kind::Bc6U: case Kind::Bc6S: {
++        uint16_t rgb[48];
++        bcdec_bc6h_half(src, rgb, 12, k == Kind::Bc6S);
++        for (int i = 0; i < 16; ++i) {
++            const uint16_t rgba[4] = {rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2], 0x3C00};
++            std::memcpy(out + i * 8, rgba, 8);
++        }
++        break;
++    }
++    case Kind::Bc7: bcdec_bc7(src, out, 16); break;
++    }
++}
++
++// Position of a block inside a PS4 8x8 micro tile (same order as tiling.comp).
++// mode: 0 display, 1 thin, 2 depth, other thick.
++inline uint32_t MicroIndex(uint32_t x, uint32_t y, uint32_t z, uint32_t mode,
++                           uint32_t thickness, uint32_t block_bytes) {
++    const uint32_t x0 = x & 1, x1 = (x >> 1) & 1, x2 = (x >> 2) & 1;
++    const uint32_t y0 = y & 1, y1 = (y >> 1) & 1, y2 = (y >> 2) & 1;
++    const auto pack = [](uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e,
++                         uint32_t f) {
++        return a | b << 1 | c << 2 | d << 3 | e << 4 | f << 5;
++    };
++    if (mode == 0) {
++        return block_bytes == 8 ? pack(x0, y0, x1, x2, y1, y2) : pack(y0, x0, x1, x2, y1, y2);
++    }
++    if (mode == 1 || mode == 2 || thickness == 1) {
++        return pack(x0, y0, x1, y1, x2, y2);
++    }
++    return pack(x0, y0, z & 1, x1, y1, (z >> 1) & 1) | x2 << 6 | y2 << 7;
++}
++
++} // namespace VideoCore::Bc
+diff --git a/gpu/shadps4/video_core/texture_cache/image.cpp b/gpu/shadps4/video_core/texture_cache/image.cpp
+index 2a15e32..44f0741 100644
+--- a/gpu/shadps4/video_core/texture_cache/image.cpp
++++ b/gpu/shadps4/video_core/texture_cache/image.cpp
+@@ -144,11 +144,15 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
+             flags |= vk::ImageCreateFlagBits::e2DViewCompatibleEXT;
+         }
+     }
+-    if (info.props.is_block && instance.IsBlockTexelViewSupported()) {
++    if (info.props.is_block && instance.IsBlockTexelViewSupported() &&
++        !instance.IsBcEmulated(info.pixel_format)) {
+         flags |= vk::ImageCreateFlagBits::eBlockTexelViewCompatible;
+     }
+ 
+     usage_flags = ImageUsageFlags(instance, info);
++    if (instance.IsBcEmulated(info.pixel_format)) {
++        usage_flags &= ~vk::ImageUsageFlagBits::eStorage;
++    }
+     format_features = FormatFeatureFlags(usage_flags);
+     if (info.props.is_depth) {
+         aspect_mask = vk::ImageAspectFlagBits::eDepth;
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+index 16d1436..cb52821 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+@@ -19,6 +19,7 @@
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+ #include "video_core/renderer_vulkan/vk_wait_diagnostics.h"
+ #include "video_core/texture_cache/aliasing.h"
++#include "video_core/texture_cache/bc_decode.h"
+ #include "video_core/texture_cache/host_compatibility.h"
+ #include "video_core/texture_cache/texture_cache.h"
+ #include <vulkan/vulkan_format_traits.hpp>
+@@ -347,7 +348,8 @@ void TextureCache::ProcessDownloadImages() {
+ 
+ std::optional<TextureCache::PendingDownload> TextureCache::RecordImageDownload(ImageId image_id) {
+     Image& image = slot_images[image_id];
+-    if (False(image.flags & ImageFlagBits::GpuModified)) {
++    if (False(image.flags & ImageFlagBits::GpuModified) ||
++        instance.IsBcEmulated(image.info.pixel_format)) {
+         return std::nullopt;
+     }
+     const u32 download_size = image.info.pitch * image.info.size.height * image.info.size.depth *
+@@ -378,7 +380,9 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
+     Image& image = slot_images[image_id];
+     ResolveReadbacks(image.info.guest_address, image.info.guest_size, true,
+                      ReadbackSource::ImageDownload);
+-    if (False(image.flags & ImageFlagBits::GpuModified)) {
++    // Decoded texels must never be written back over the guest's BC blocks.
++    if (False(image.flags & ImageFlagBits::GpuModified) ||
++        instance.IsBcEmulated(image.info.pixel_format)) {
+         return;
+     }
+     const u32 download_size = image.info.pitch * image.info.size.height * image.info.size.depth *
+@@ -1318,6 +1322,84 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
+     return image.FindView(desc.view_info, false);
+ }
+ 
++static Bc::Kind BcKind(const vk::Format format) {
++    using F = vk::Format;
++    switch (format) {
++    case F::eBc2UnormBlock: case F::eBc2SrgbBlock: return Bc::Kind::Bc2;
++    case F::eBc3UnormBlock: case F::eBc3SrgbBlock: return Bc::Kind::Bc3;
++    case F::eBc4UnormBlock: return Bc::Kind::Bc4;
++    case F::eBc4SnormBlock: return Bc::Kind::Bc4S;
++    case F::eBc5UnormBlock: return Bc::Kind::Bc5;
++    case F::eBc5SnormBlock: return Bc::Kind::Bc5S;
++    case F::eBc6HUfloatBlock: return Bc::Kind::Bc6U;
++    case F::eBc6HSfloatBlock: return Bc::Kind::Bc6S;
++    case F::eBc7UnormBlock: case F::eBc7SrgbBlock: return Bc::Kind::Bc7;
++    default: return Bc::Kind::Bc1;
++    }
++}
++
++// Reads the guest's BC blocks, detiles and decodes them on the CPU, then uploads plain texels.
++// BC surfaces are only linear or micro tiled, never macro tiled (see ImageInfo::UpdateSize).
++void TextureCache::UploadDecodedBc(Image& image, std::span<const vk::BufferImageCopy> copies) {
++    const auto& info = image.info;
++    const Bc::Kind kind = BcKind(info.pixel_format);
++    const u32 block_bytes = Bc::BlockBytes(kind);
++    const u32 texel = Bc::TexelBytes(kind);
++    const u32 mode = info.props.is_tiled
++                         ? static_cast<u32>(AmdGpu::GetMicroTileMode(info.tile_mode))
++                         : 0;
++    const u32 thickness =
++        info.props.is_tiled ? AmdGpu::GetMicroTileThickness(info.array_mode) : 1;
++
++    for (vk::BufferImageCopy copy : copies) {
++        const auto& mip = info.mips_layout[copy.imageSubresource.mipLevel];
++        const u32 width = copy.imageExtent.width;
++        const u32 height = copy.imageExtent.height;
++        const u32 slices = info.props.is_volume ? copy.imageExtent.depth
++                                                : copy.imageSubresource.layerCount;
++        const u32 pitch = std::max((mip.pitch + 3) / 4, 1u);
++        const u32 rows = std::max((mip.height + 3) / 4, 1u);
++        const u64 slice_size = u64(width) * height * texel;
++        const auto staging =
++            runtime.GetStagingPool().Request(slice_size * slices, MemoryType::HostUncached, 16);
++        u8* const out = reinterpret_cast<u8*>(staging.mapped);
++        const u8* const guest = std::bit_cast<const u8*>(info.guest_address) + mip.offset;
++
++        for (u32 z = 0; z < slices; ++z) {
++            for (u32 by = 0; by < (height + 3) / 4; ++by) {
++                for (u32 bx = 0; bx < (width + 3) / 4; ++bx) {
++                    u64 offset;
++                    if (!info.props.is_tiled) {
++                        offset = (u64(z) * rows * pitch + u64(by) * pitch + bx) * block_bytes;
++                    } else {
++                        const u64 tile_bytes = u64(64) * thickness * block_bytes;
++                        offset = u64(z / thickness) * pitch * rows * thickness * block_bytes +
++                                 (u64(by / 8) * (pitch / 8) + bx / 8) * tile_bytes +
++                                 u64(Bc::MicroIndex(bx, by, z, mode, thickness, block_bytes)) *
++                                     block_bytes;
++                    }
++                    if (offset + block_bytes > mip.size) {
++                        continue;
++                    }
++                    u8 block[16 * 8];
++                    Bc::DecodeBlock(kind, guest + offset, block);
++                    const u32 copy_w = std::min(4u, width - bx * 4);
++                    for (u32 y = 0; y < std::min(4u, height - by * 4); ++y) {
++                        std::memcpy(out + z * slice_size +
++                                        (u64(by * 4 + y) * width + bx * 4) * texel,
++                                    block + y * 4 * texel, copy_w * texel);
++                    }
++                }
++            }
++        }
++        staging.Flush();
++        copy.bufferOffset = staging.offset;
++        copy.bufferRowLength = 0;
++        copy.bufferImageHeight = 0;
++        runtime.UploadImage(&image, staging.buffer, std::span{&copy, 1});
++    }
++}
++
+ void TextureCache::RefreshImage(Image& image) {
+     if (False(image.flags & ImageFlagBits::Dirty) || image.info.num_samples > 1) {
+         return;
+@@ -1397,6 +1479,11 @@ void TextureCache::RefreshImage(Image& image) {
+ 
+     scheduler.EndRendering();
+ 
++    if (instance.IsBcEmulated(image.info.pixel_format)) {
++        UploadDecodedBc(image, image_copies);
++        return;
++    }
++
+     const auto [in_buffer, in_offset] =
+         buffer_cache.ObtainBufferForImage(image.info.guest_address, image.info.guest_size);
+     const auto [buffer, offset] = tile_manager.DetileImage(in_buffer, in_offset, image.info);
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.h b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+index 18e39d1..7a0e789 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.h
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+@@ -223,6 +223,8 @@ public:
+     /// Creates a new image with provided image info and copies subresources from image_id
+     [[nodiscard]] ImageId ExpandImage(const ImageInfo& info, ImageId image_id);
+ 
++    void UploadDecodedBc(Image& image, std::span<const vk::BufferImageCopy> copies);
++
+     /// Reuploads image contents.
+     void RefreshImage(Image& image);
+ 
