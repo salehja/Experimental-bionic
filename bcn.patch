@@ -1,3 +1,43 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index e9b900f..3744b5f 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <string>
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
+@@ -433,8 +434,25 @@ GraphicsPipeline::GraphicsPipeline(
+     auto [pipeline_result, pipe] =
+         CreateCachedGraphicsPipeline(device, pipeline_cache, pipeline_info, key,
+                                      instance.GetPipelineBinaryGlobalKey(), binary_directory);
+-    ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
+-               vk::to_string(pipeline_result));
++    // Some drivers (PowerVR) reject a few pipelines. Skip their draws instead of stopping.
++    if (pipeline_result != vk::Result::eSuccess) {
++        std::string formats;
++        for (u32 i = 0; i < key.num_color_attachments; ++i) {
++            formats += vk::to_string(color_formats[i]) + " ";
++        }
++        std::string stage_names;
++        for (const auto& shader_stage : shader_stages) {
++            stage_names += vk::to_string(shader_stage.stage) + " ";
++        }
++        LOG_ERROR(Render_Vulkan,
++                  "PVR_SKIP pipeline failed: {} | {} | stages {} | colors {} | depth {} | "
++                  "topology {} | polygon {} | logicop {} | samples {}",
++                  vk::to_string(pipeline_result), debug_str, stage_names, formats,
++                  vk::to_string(pipeline_rendering_ci.depthAttachmentFormat),
++                  vk::to_string(topology), vk::to_string(raster_chain.get().polygonMode),
++                  bool(color_blending.logicOpEnable), u32(key.num_samples));
++        return;
++    }
+     pipeline = std::move(pipe);
+     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
+ 
 diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
 index 854d690..bf7633d 100644
 --- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
@@ -52,6 +92,30 @@ index df56b2e..3a2358c 100644
      [[nodiscard]] vk::Format GetSupportedFormat(vk::Format format,
                                                  vk::FormatFeatureFlags2 flags) const;
  
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 314bc2d..767ccc8 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -950,6 +950,9 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
+         }
+     }
+     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline({}, prepared);
++    if (pipeline && !pipeline->Handle()) {
++        pipeline = nullptr; // rejected by the driver, see PVR_SKIP
++    }
+     const PreparedDraw* used_prepared = pipeline_cache.UsedPrepared();
+     if (prepared) {
+         draw_prep->Count(pipeline != nullptr &&
+@@ -1212,6 +1215,9 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+         .instance_sgpr_offset = instance_sgpr_offset,
+     };
+     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params);
++    if (pipeline && !pipeline->Handle()) {
++        pipeline = nullptr; // rejected by the driver, see PVR_SKIP
++    }
+     if (!pipeline) {
+         return;
+     }
 diff --git a/gpu/shadps4/video_core/texture_cache/bc_decode.h b/gpu/shadps4/video_core/texture_cache/bc_decode.h
 new file mode 100644
 index 0000000..a586021
