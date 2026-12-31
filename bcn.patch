@@ -1,5 +1,5 @@
 diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
-index e9b900f..3744b5f 100644
+index e9b900f..2952d45 100644
 --- a/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
 +++ b/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
 @@ -1,6 +1,7 @@
@@ -38,6 +38,26 @@ index e9b900f..3744b5f 100644
      pipeline = std::move(pipe);
      SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
  
+@@ -447,10 +465,15 @@ GraphicsPipeline::GraphicsPipeline(
+         auto [square_result, square] =
+             CreateCachedGraphicsPipeline(device, pipeline_cache, square_info, key,
+                                          instance.GetPipelineBinaryGlobalKey(), binary_directory);
+-        ASSERT_MSG(square_result == vk::Result::eSuccess,
+-                   "Failed to create the squaring pipeline: {}", vk::to_string(square_result));
+-        square_pipeline = std::move(square);
+-        SetObjectName(device, *square_pipeline, "Graphics Pipeline {} squaring pass", debug_str);
++        if (square_result == vk::Result::eSuccess) {
++            square_pipeline = std::move(square);
++            SetObjectName(device, *square_pipeline, "Graphics Pipeline {} squaring pass",
++                          debug_str);
++        } else {
++            // Draw without the second blend pass; only this effect looks different.
++            LOG_ERROR(Render_Vulkan, "PVR_SKIP squaring pipeline failed: {} | {}",
++                      vk::to_string(square_result), debug_str);
++        }
+     }
+     g_gow3_pipeline_total_ns += NsSince(started);
+     ++g_gow3_pipelines_built;
 diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
 index 854d690..bf7633d 100644
 --- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
